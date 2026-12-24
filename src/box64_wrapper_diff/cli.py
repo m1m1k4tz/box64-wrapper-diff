@@ -11,6 +11,7 @@ import sys
 
 from .differ import DiffResult, diff_symbols
 from .elf_parser import ElfError, ElfInfo, parse_elf_symbols
+from .log_parser import LogTriageResult, triage_log
 from .private_header import merge_stubs, parse_private_header
 
 
@@ -132,7 +133,120 @@ def _format_inspect_text(elf: ElfInfo, syms: list) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _format_log_triage_text(res: LogTriageResult) -> str:
+    log = res.parsed_log
+    lines = [
+        f"Box64 log triage ({'32-bit' if log.is_32bit else '64-bit'}): "
+        f"{len(log.native_wrapped_libs)} wrapped libs | "
+        f"{len(log.missing_symbols)} missing symbols | "
+        f"{len(log.dlopen_failures)} dlopen failures",
+    ]
+    if log.dlopen_failures:
+        lines.append("")
+        lines.append(f"dlopen / needed-lib failures ({len(log.dlopen_failures)}):")
+        for lib in log.dlopen_failures:
+            lines.append(f"  {lib}")
+
+    if res.resolved_matches:
+        lines.append("")
+        lines.append(f"Resolved missing symbols ({len(res.resolved_matches)}):")
+        for m in res.resolved_matches:
+            stub = m.elf_symbol.to_wrapperhelper_stub() if m.elf_symbol else ""
+            lines.append(
+                f"  {m.event.lookup_key:<36} [{m.status:<14}] {m.library_name} "
+                f"({m.private_header})  ->  {stub}"
+            )
+
+    if res.unresolved_symbols:
+        lines.append("")
+        lines.append(f"Unresolved symbols ({len(res.unresolved_symbols)}):")
+        for ev in res.unresolved_symbols:
+            hint = f" (hint: {ev.hint_lib})" if ev.hint_lib else ""
+            lines.append(f"  {ev.lookup_key:<36} {ev.severity}{hint}")
+
+    return "\n".join(lines) + "\n"
+
+
+def _run_from_log(
+    log_path: str,
+    box64_repo: str | None,
+    *,
+    bits: int | None = None,
+    so_search_dirs: list[str] | None = None,
+    extra_libs: list[str] | None = None,
+    include_versions: bool = False,
+    fmt: str = "text",
+    output_path: str | None = None,
+    exit_nonzero: bool = False,
+) -> int:
+    if not box64_repo:
+        print("error: --box64-repo (or $BOX64_REPO) is required with --from-log / from-log", file=sys.stderr)
+        return 2
+    if log_path == "-":
+        log_text = sys.stdin.read()
+    else:
+        log_text = Path(log_path).read_text(encoding="utf-8", errors="replace")
+
+    res = triage_log(
+        log_text,
+        box64_repo,
+        bits=bits,
+        so_search_dirs=so_search_dirs,
+        extra_libs=extra_libs,
+        include_versions=include_versions,
+    )
+    if fmt == "json":
+        output = json.dumps(res.to_dict(), indent=2) + "\n"
+    elif fmt == "stubs":
+        stubs = [
+            m.elf_symbol.to_wrapperhelper_stub()
+            for m in res.resolved_matches
+            if m.elf_symbol is not None and m.status == "missing"
+        ]
+        output = ("\n".join(stubs) + "\n") if stubs else ""
+    else:
+        output = _format_log_triage_text(res)
+
+    if output_path:
+        Path(output_path).write_text(output, encoding="utf-8")
+    else:
+        sys.stdout.write(output)
+
+    if exit_nonzero and (res.resolved_matches or res.unresolved_symbols or res.parsed_log.dlopen_failures):
+        return 1
+    return 0
+
+
+def _cmd_from_log(args: argparse.Namespace) -> int:
+    return _run_from_log(
+        args.log_path,
+        args.box64_repo,
+        bits=args.bits,
+        so_search_dirs=args.so_search_dir,
+        extra_libs=args.lib,
+        include_versions=args.include_versions,
+        fmt=args.format,
+        output_path=args.output,
+        exit_nonzero=args.exit_nonzero,
+    )
+
+
 def _cmd_diff(args: argparse.Namespace) -> int:
+    if args.from_log:
+        return _run_from_log(
+            args.from_log,
+            args.box64_repo,
+            bits=args.bits,
+            so_search_dirs=args.so_search_dir,
+            extra_libs=args.lib,
+            include_versions=args.include_versions,
+            fmt=args.format,
+            output_path=args.output,
+            exit_nonzero=args.exit_nonzero,
+        )
+    if not args.so_path or not args.private_h:
+        print("error: diff requires <so_path> <private_h> or --from-log <log_path>", file=sys.stderr)
+        return 2
     elf_info = parse_elf_symbols(
         args.so_path,
         include_versions=args.include_versions,
@@ -263,6 +377,35 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_log_args(parser: argparse.ArgumentParser) -> None:
+    import os
+
+    parser.add_argument(
+        "--box64-repo",
+        default=os.environ.get("BOX64_REPO"),
+        help="Path to Box64 checkout for mapping SONAMEs to wrapped*_private.h (default: $BOX64_REPO).",
+    )
+    parser.add_argument(
+        "--bits",
+        type=int,
+        choices=(32, 64),
+        default=None,
+        help="Force 32-bit (src/wrapped32/) or 64-bit (src/wrapped/) lookup (default: auto from log).",
+    )
+    parser.add_argument(
+        "--so-search-dir",
+        action="append",
+        default=[],
+        help="Additional directory to search when resolving SONAMEs to host .so files (repeatable).",
+    )
+    parser.add_argument(
+        "--lib",
+        action="append",
+        default=[],
+        help="Additional library SONAME or path to include in symbol resolution (repeatable).",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="box64-wrapper-diff",
@@ -276,10 +419,16 @@ def build_parser() -> argparse.ArgumentParser:
     # diff
     p_diff = subparsers.add_parser(
         "diff",
-        help="Compare a shared library (.so) against a Box64 wrapped*_private.h header.",
+        help="Compare a shared library (.so) against a Box64 wrapped*_private.h header (or --from-log).",
     )
-    p_diff.add_argument("so_path", help="Path to the ELF shared library (.so).")
-    p_diff.add_argument("private_h", help="Path to Box64's wrapped*_private.h file.")
+    p_diff.add_argument("so_path", nargs="?", default=None, help="Path to the ELF shared library (.so).")
+    p_diff.add_argument("private_h", nargs="?", default=None, help="Path to Box64's wrapped*_private.h file.")
+    p_diff.add_argument(
+        "--from-log",
+        default=None,
+        help="Parse a Box64 stderr log file (or '-' for stdin) to auto-resolve .so and wrapped*_private.h.",
+    )
+    _add_log_args(p_diff)
     _add_elf_filter_args(p_diff)
     p_diff.add_argument("--format", choices=("text", "json"), default="text")
     p_diff.add_argument("--show-commented", action="store_true", help="List symbols tracked only as comments.")
@@ -296,6 +445,27 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_diff.add_argument("-o", "--output", default=None, help="Write report to file instead of stdout.")
     p_diff.set_defaults(func=_cmd_diff)
+
+    # from-log
+    p_log = subparsers.add_parser(
+        "from-log",
+        help="Parse a Box64 stderr/crash log, resolve host .so + wrapped*_private.h, and diff missing symbols.",
+    )
+    p_log.add_argument("log_path", help="Path to Box64 stderr/log file, or '-' to read from stdin.")
+    _add_log_args(p_log)
+    p_log.add_argument(
+        "--include-versions",
+        action="store_true",
+        help="Include non-default legacy ELF symbol versions in full library diffs.",
+    )
+    p_log.add_argument("--format", choices=("text", "json", "stubs"), default="text")
+    p_log.add_argument(
+        "--exit-nonzero",
+        action="store_true",
+        help="Exit with code 1 if missing symbols or dlopen failures were found.",
+    )
+    p_log.add_argument("-o", "--output", default=None, help="Write output to file instead of stdout.")
+    p_log.set_defaults(func=_cmd_from_log)
 
     # stubs
     p_stubs = subparsers.add_parser(

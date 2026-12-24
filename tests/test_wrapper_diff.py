@@ -391,6 +391,72 @@ class LiveBox64ValidationTests(unittest.TestCase):
         self.assertEqual(len(result.kind_mismatches), 0)
         self.assertEqual(len(result.stale_active), 0)
 
+    def test_live_from_log_resolves_libz_missing_symbol(self):
+        box64_repo = os.environ.get("BOX64_REPO")
+        libz = Path("/lib/x86_64-linux-gnu/libz.so.1")
+        if not box64_repo or not libz.exists():
+            self.skipTest("Set BOX64_REPO and run on a Linux host with libz.so.1")
+
+        sample_log = (
+            "Using native(wrapped) libz.so.1\n"
+            "Error: PltResolver: Symbol crc32_combine_gen(ver 2: crc32_combine_gen@ZLIB_1.2.12) "
+            "not found, cannot apply R_X86_64_JUMP_SLOT 0x104020 in app\n"
+            "Error: Symbol gzprintf not found, cannot apply R_X86_64_JUMP_SLOT @0x104028 (0x0) "
+            "in app (ver=0 / (none))\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            log_path = Path(td) / "crash.log"
+            out_path = Path(td) / "triage.json"
+            log_path.write_text(sample_log, encoding="utf-8")
+            rc = main(
+                [
+                    "diff",
+                    "--from-log",
+                    str(log_path),
+                    "--box64-repo",
+                    box64_repo,
+                    "--format",
+                    "json",
+                    "--exit-nonzero",
+                    "-o",
+                    str(out_path),
+                ]
+            )
+            self.assertEqual(rc, 1)
+            payload = json.loads(out_path.read_text(encoding="utf-8"))
+            by_sym = {m["symbol"]: m for m in payload["resolved_matches"]}
+            self.assertIn("crc32_combine_gen", by_sym)
+            self.assertEqual(by_sym["crc32_combine_gen"]["status"], "missing")
+            self.assertEqual(
+                by_sym["crc32_combine_gen"]["elf_symbol"]["stub"],
+                "//GO(crc32_combine_gen, ",
+            )
+            self.assertIn("gzprintf", by_sym)
+            self.assertEqual(by_sym["gzprintf"]["status"], "commented_only")
+
+
+class LogParserTests(unittest.TestCase):
+    def test_parse_box64_log_variants(self):
+        from box64_wrapper_diff.log_parser import parse_box64_log
+
+        sample = """
+        Using native(wrapped) libfoo.so.1
+        Using emulated libgame.so
+        Warning: Cannot dlopen("libmissing.so.2"/0x7f00, 2)
+        Error: Symbol alpha_sym not found, cannot apply R_X86_64_JUMP_SLOT @0x1234 (0x0) in app (ver=0 / (none))
+        Error: PltResolver: Symbol beta_sym(ver 3: beta_sym@FOO_1.0) not found, cannot apply R_X86_64_JUMP_SLOT 0x5678 in libgame.so (local_maplib=0x0, global maplib=0x1, deepbind=0)
+        Symbol "gamma_sym" not found in 0x9999(libfoo.so.1)
+        """
+        parsed = parse_box64_log(sample)
+        self.assertFalse(parsed.is_32bit)
+        self.assertEqual(parsed.native_wrapped_libs, ["libfoo.so.1"])
+        self.assertEqual(parsed.emulated_libs, ["libgame.so"])
+        self.assertEqual(parsed.dlopen_failures, ["libmissing.so.2"])
+        syms = {e.symbol: e for e in parsed.missing_symbols}
+        self.assertEqual(set(syms), {"alpha_sym", "beta_sym", "gamma_sym"})
+        self.assertEqual(syms["beta_sym"].version, "FOO_1.0")
+        self.assertEqual(syms["gamma_sym"].hint_lib, "libfoo.so.1")
+
 
 if __name__ == "__main__":
     unittest.main()

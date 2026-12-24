@@ -43,6 +43,11 @@ Zero third-party dependencies (Python 3.10+ stdlib only—no `readelf`, `nm`, or
 
 # 5. Inspect all exported symbols of a brand-new .so (or emit stubs for all of them)
 ./scripts/box64_wrapper_diff.py inspect /lib/x86_64-linux-gnu/libz.so.1 --format stubs
+
+# 6. Auto-triage a crashed Box64 stderr log (resolves host .so + wrapped*_private.h automatically)
+./scripts/box64_wrapper_diff.py from-log crash.log --box64-repo /path/to/box64 --format json
+# Or via diff --from-log:
+./scripts/box64_wrapper_diff.py diff --from-log crash.log --box64-repo /path/to/box64 --format json
 ```
 
 Or install as a CLI command:
