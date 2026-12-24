@@ -1,0 +1,80 @@
+# box64-wrapper-diff
+
+Pure-Python ELF shared-library (`.so`) symbol differ and `wrapperhelper` stub generator for [Box64](https://github.com/ptitSeb/box64)'s `src/wrapped/wrapped*_private.h` and `src/wrapped32/wrapped*_private.h` headers.
+
+Zero third-party dependencies (Python 3.10+ stdlib only—no `readelf`, `nm`, or `pyelftools` required) and **read-only by default**.
+
+> **Context:** Built as a standalone companion tool following the discussion in [ptitSeb/box64#4947](https://github.com/ptitSeb/box64/issues/4947), complementing [box64-opcode-matrix](https://github.com/m1m1k4tz/box64-opcode-matrix) and [box64-dynarec-oracle](https://github.com/m1m1k4tz/box64-dynarec-oracle). Because Box64's `CONTRIBUTING.md` / `AGENTS.md` policy restricts upstream PRs to predominantly human-authored code, this AI-assisted implementation lives here as an external tool.
+
+## Features
+
+- **Pure-Python ELF32 & ELF64 `.dynsym` parser:**
+  - Supports both 64-bit (`src/wrapped/`) and 32-bit (`src/wrapped32/`) shared libraries (little- and big-endian).
+  - Extracts defined (`shndx != UND/ABS`), exported (`GLOBAL`, `WEAK`, `GNU_UNIQUE`), default/protected `FUNC`, `IFUNC`, `OBJECT`, and `TLS` symbols.
+  - Parses GNU symbol versioning (`.gnu.version` + `.gnu.version_d`): strips default version tags (`sym@@VER` → `sym`) and skips non-default compatibility versions (`sym@VER`) by default, with `--include-versions` to opt in.
+  - Filters linker/CRT boilerplate (`_init`, `_fini`, `_edata`, `_end`, `__bss_start`, etc.) by default (`--include-boilerplate` to include).
+- **Box64 `wrapped*_private.h` parser & non-destructive merger:**
+  - Recognizes all 16 Box64 wrapper macros (`GO`, `GO2`, `GOD`, `GOM`, `GOS`, `GOSM`, `GOW`, `GOW2`, `GOWD`, `GOWM`, `GOWS`, `DATA`, `DATAB`, `DATAM`, `DATAR`, `DATAV`).
+  - Separates **active**, **already-commented** (`//GO(...)`), and **truly missing** exports so commented entries are never duplicated.
+  - Flags `func` vs `data` kind mismatches (and optionally `GLOBAL` vs `WEAK` binding mismatches).
+- **Direct `wrapperhelper` stub compatibility:**
+  - Maps ELF symbol types and bindings to exact `wrapperhelper` request syntax:
+    - `FUNC` / `IFUNC` (`GLOBAL`) → `//GO(sym, `
+    - `FUNC` / `IFUNC` (`WEAK`) → `//GOW(sym, `
+    - `OBJECT` / `TLS` (`GLOBAL`) → `//DATA(sym, `
+    - `OBJECT` / `TLS` (`WEAK`) → `//DATAV(sym, `
+  - `merge` inserts missing stubs into a copy of `_private.h` (sorted alphabetically at top-level preprocessor depth, or appended at EOF) ready to pass into `wrapperhelper/bin/wrapperhelper`.
+
+## Quick Start
+
+```bash
+# 1. Diff a host .so against Box64's wrapped*_private.h
+./scripts/box64_wrapper_diff.py diff /lib/x86_64-linux-gnu/libz.so.1 /path/to/box64/src/wrapped/wrappedlibz_private.h
+
+# 2. Machine-readable JSON diff (including commented & stale entries)
+./scripts/box64_wrapper_diff.py diff /lib/x86_64-linux-gnu/libz.so.1 /path/to/box64/src/wrapped/wrappedlibz_private.h --format json
+
+# 3. Emit only the missing wrapperhelper request stubs
+./scripts/box64_wrapper_diff.py stubs /lib/x86_64-linux-gnu/libz.so.1 /path/to/box64/src/wrapped/wrappedlibz_private.h
+
+# 4. Merge missing stubs into a temporary copy and feed into Box64's wrapperhelper
+./scripts/box64_wrapper_diff.py merge /lib/x86_64-linux-gnu/libz.so.1 /path/to/box64/src/wrapped/wrappedlibz_private.h -o /tmp/wrappedlibz_private.h
+/path/to/box64/wrapperhelper/bin/wrapperhelper support.h /tmp/wrappedlibz_private.h /tmp/wrappedlibz_solved.h
+
+# 5. Inspect all exported symbols of a brand-new .so (or emit stubs for all of them)
+./scripts/box64_wrapper_diff.py inspect /lib/x86_64-linux-gnu/libz.so.1 --format stubs
+```
+
+Or install as a CLI command:
+
+```bash
+pip install -e .
+box64-wrapper-diff --help
+```
+
+## Example Output
+
+```text
+ELF: /lib/x86_64-linux-gnu/libz.so.1 [ELF64 little-endian x86_64] (SONAME: libz.so.1)
+Header: /path/to/box64/src/wrapped/wrappedlibz_private.h
+Summary: 88 exported | 82 wrapped | 3 commented | 3 missing | 0 stale-active
+
+Missing from private header (3):
+  crc32_combine_gen                        FUNC   GLOBAL [@@ZLIB_1.2.12]  ->  //GO(crc32_combine_gen, 
+  crc32_combine_gen64                      FUNC   GLOBAL [@@ZLIB_1.2.12]  ->  //GO(crc32_combine_gen64, 
+  crc32_combine_op                         FUNC   GLOBAL [@@ZLIB_1.2.12]  ->  //GO(crc32_combine_op, 
+```
+
+## Running Tests
+
+```bash
+# Unit tests (standalone, including synthetic ELF32 & ELF64 fixtures)
+PYTHONPATH=src python3 -m unittest discover -s tests -v
+
+# Include live validation against a local Box64 checkout
+BOX64_REPO=/path/to/box64 PYTHONPATH=src python3 -m unittest discover -s tests -v
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).
