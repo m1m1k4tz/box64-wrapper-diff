@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "box64-wrapper-diff"
+version = "0.1.0"
+description = "ELF shared-library (.so) symbol differ and wrapperhelper stub generator for Box64's wrapped*_private.h headers."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [
+  { name = "Alexander Arnold" },
+]
+keywords = ["box64", "box32", "elf", "wrapper", "wrapperhelper", "symbols", "dynsym"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Software Development :: Code Generators",
+]
+
+[project.scripts]
+box64-wrapper-diff = "box64_wrapper_diff.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
