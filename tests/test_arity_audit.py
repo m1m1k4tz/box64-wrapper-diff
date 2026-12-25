@@ -100,6 +100,29 @@ class TestArityAudit(unittest.TestCase):
             self.assertEqual(res.checked_count, 1)
             self.assertEqual(res.mismatches, [])
 
+    def test_if0_dead_blocks_and_void_ptr_emu_are_handled(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            w64 = repo / "src" / "wrapped"
+            w64.mkdir(parents=True)
+            (w64 / "wrappeddemo.c").write_text(
+                "EXPORT int my_vasprintf(x64emu_t* emu, char** buff, void* fmt, void* b) { return 0; }\n"
+                "#if 0\n"
+                "EXPORT int my_vasprintf(x64emu_t* emu, void* s, void* f, void* b, void* v) { return 0; }\n"
+                "#endif\n"
+                "EXPORT void* my_xmlReaderForIO(void *emu, void *a, void *b) { return a; }\n",
+                encoding="utf-8",
+            )
+            (w64 / "wrappeddemo_private.h").write_text(
+                "GOWM(vasprintf, iFEppA)\n"
+                "GOM(xmlReaderForIO, pFEpp)\n",
+                encoding="utf-8",
+            )
+
+            res = audit_wrapper_arity(repo, bits=64)
+            self.assertEqual(res.checked_count, 2)
+            self.assertEqual(res.mismatches, [])
+
 
 if __name__ == "__main__":
     unittest.main()

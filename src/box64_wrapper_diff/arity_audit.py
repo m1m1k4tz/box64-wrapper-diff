@@ -171,6 +171,33 @@ def _count_c_params(raw_params: str) -> tuple[int, bool]:
     return (len(parts), False)
 
 
+def _strip_if0_blocks(text: str) -> str:
+    """Replace lines inside `#if 0 ... #endif` blocks with blank lines, preserving line numbers."""
+    out: list[str] = []
+    depth = 0
+    if0_depth: int | None = None
+    for line in text.splitlines(keepends=True):
+        stripped = line.lstrip()
+        if re.match(r"#\s*if\b", stripped):
+            depth += 1
+            if if0_depth is None and re.match(r"#\s*if\s+0\b", stripped):
+                if0_depth = depth
+                out.append("\n")
+                continue
+        elif re.match(r"#\s*(?:else|elif)\b", stripped):
+            if if0_depth is not None and depth == if0_depth:
+                if0_depth = None
+        elif re.match(r"#\s*endif\b", stripped):
+            if if0_depth is not None and depth == if0_depth:
+                if0_depth = None
+                depth = max(0, depth - 1)
+                out.append("\n")
+                continue
+            depth = max(0, depth - 1)
+        out.append("\n" if if0_depth is not None else line)
+    return "".join(out)
+
+
 def index_my_functions_by_file(
     wrapped_dir: Path,
 ) -> tuple[dict[str, dict[str, CFunctionArity]], dict[str, CFunctionArity], dict[str, str]]:
@@ -180,7 +207,7 @@ def index_my_functions_by_file(
     altmy_by_file: dict[str, str] = {}
     for c_file in sorted(wrapped_dir.glob("*.c")):
         file_map: dict[str, CFunctionArity] = {}
-        text = c_file.read_text(encoding="utf-8", errors="replace")
+        text = _strip_if0_blocks(c_file.read_text(encoding="utf-8", errors="replace"))
         m_alt = _RE_ALTMY.search(text)
         if m_alt:
             altmy_by_file[c_file.stem] = m_alt.group("prefix")
@@ -294,7 +321,11 @@ def audit_wrapper_arity(
 
             checked += 1
             first_param = cfunc.raw_params.split(",", 1)[0] if cfunc.raw_params else ""
-            c_takes_emu = "x64emu_t" in first_param or "x86emu_t" in first_param
+            c_takes_emu = (
+                "x64emu_t" in first_param
+                or "x86emu_t" in first_param
+                or bool(re.search(r"\*\s*emu\b", first_param))
+            )
             emu_mismatch = passes_emu != c_takes_emu
 
             if sig_arity != cfunc.param_count or emu_mismatch:
