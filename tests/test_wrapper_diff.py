@@ -458,5 +458,129 @@ class LogParserTests(unittest.TestCase):
         self.assertEqual(syms["gamma_sym"].hint_lib, "libfoo.so.1")
 
 
+class LintAndParityTests(unittest.TestCase):
+    def test_lint_sret_arity_ifdef_and_custom_structs(self):
+        from box64_wrapper_diff.private_header import lint_private_header, parse_private_header_text
+
+        header_text = """\
+#if !(defined(GO) && defined(GOM) && defined(GO2) && defined(DATA))
+#error Meh....
+#endif
+//%S J SDL2_GUID_t uuuu
+GOS(SDL_JoystickGetDeviceGUID, JFEi)
+#ifdef HAVE_LD80BITS
+GOS(strtold, pEEpBp_)
+GOW(strtold_l, DEpBp_a)
+#else
+//GOS(strtold, KEpBp_)
+GOW2(strtold_l, KEpBp_a, strtod_l)
+#endif
+GOS(good_strtold, pEEppBp_)
+GO(bad_cc, iQii)
+GO(bad_type, iE?)
+"""
+        parsed = parse_private_header_text(header_text, path="src/wrapped32/wrappedtest_private.h")
+        self.assertIn("J", parsed.custom_struct_letters)
+        self.assertEqual(parsed.active_by_symbol["strtold"][0].condition, "defined(HAVE_LD80BITS)")
+        self.assertEqual(parsed.commented_by_symbol["strtold"][0].condition, "!(defined(HAVE_LD80BITS))")
+
+        findings = lint_private_header(parsed, is_32bit=True)
+        by_sym_code = {(f.symbol, f.code): f for f in findings}
+        # Custom //%S J struct and good_strtold (pEEppBp_) must pass cleanly
+        self.assertNotIn("SDL_JoystickGetDeviceGUID", {f.symbol for f in findings})
+        self.assertNotIn("good_strtold", {f.symbol for f in findings})
+        # Broken pEEpBp_ sret arity + #ifdef branch mismatch + bad CC + bad type must be caught
+        self.assertIn(("strtold", "sret_endptr_arity_hazard"), by_sym_code)
+        self.assertEqual(by_sym_code[("strtold", "sret_endptr_arity_hazard")].severity, "error")
+        self.assertIn(("strtold", "ifdef_branch_partial_coverage"), by_sym_code)
+        self.assertIn(("bad_cc", "invalid_calling_convention"), by_sym_code)
+        self.assertIn(("bad_type", "unknown_type_letter"), by_sym_code)
+
+    def test_parity_diff_64_vs_32(self):
+        from box64_wrapper_diff.differ import diff_wrapped_64_vs_32
+        from box64_wrapper_diff.private_header import parse_private_header_text
+
+        h64 = parse_private_header_text(
+            "GO(foo, iFi)\nGO(bar, vFv)\nGO(baz, pFp)\n",
+            path="src/wrapped/wrappeddemo_private.h",
+        )
+        h32 = parse_private_header_text(
+            "GO(foo, iEi)\n//GO(bar, vEv)\nGO(only32, vEv)\n",
+            path="src/wrapped32/wrappeddemo_private.h",
+        )
+        parity = diff_wrapped_64_vs_32(h64, h32)
+        self.assertEqual(parity.library, "wrappeddemo")
+        self.assertEqual(parity.shared_active_count, 1)
+        self.assertEqual([e.symbol for e in parity.missing_in_32], ["baz"])
+        self.assertEqual([e.symbol for e in parity.commented_only_in_32], ["bar"])
+        self.assertEqual([e.symbol for e in parity.only_in_32], ["only32"])
+
+    def test_ldconfig_recognizes_rv64_la64_ppc64(self):
+        from unittest import mock
+        from box64_wrapper_diff.log_parser import _load_ldconfig_cache
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_rv = Path(td) / "librv.so.1"
+            fake_la = Path(td) / "libla.so.1"
+            fake_i386 = Path(td) / "lib32.so.1"
+            for p in (fake_rv, fake_la, fake_i386):
+                p.write_bytes(b"\x7fELF")
+
+            fake_out = (
+                f"\tlibrv.so.1 (libc6, double-float, RISC-V) => {fake_rv}\n"
+                f"\tlibla.so.1 (libc6, LoongArch) => {fake_la}\n"
+                f"\tlib32.so.1 (libc6) => {fake_i386}\n"
+            )
+            with mock.patch("subprocess.check_output", return_value=fake_out):
+                cache64 = _load_ldconfig_cache(is_32bit=False)
+                cache32 = _load_ldconfig_cache(is_32bit=True)
+            self.assertIn("librv.so.1", cache64)
+            self.assertIn("libla.so.1", cache64)
+            self.assertNotIn("lib32.so.1", cache64)
+            self.assertIn("lib32.so.1", cache32)
+            self.assertNotIn("librv.so.1", cache32)
+
+    def test_live_cli_lint_and_parity_on_box64_repo(self):
+        box64_repo = os.environ.get("BOX64_REPO")
+        if not box64_repo or not Path(box64_repo).is_dir():
+            self.skipTest("Set BOX64_REPO to run live lint & parity CLI checks")
+
+        with tempfile.TemporaryDirectory() as td:
+            lint_out = Path(td) / "lint.json"
+            rc_lint = main(
+                [
+                    "lint",
+                    str(Path(box64_repo) / "src" / "wrapped32" / "wrappedlibc_private.h"),
+                    "--format",
+                    "json",
+                    "-o",
+                    str(lint_out),
+                ]
+            )
+            self.assertEqual(rc_lint, 0)
+            lint_data = json.loads(lint_out.read_text(encoding="utf-8"))
+            self.assertEqual(lint_data["bits"], 32)
+            self.assertEqual(lint_data["errors"], 0)
+
+            parity_out = Path(td) / "parity.json"
+            rc_par = main(
+                [
+                    "parity",
+                    "--box64-repo",
+                    box64_repo,
+                    "--lib",
+                    "wrappedlibc",
+                    "--format",
+                    "json",
+                    "-o",
+                    str(parity_out),
+                ]
+            )
+            self.assertEqual(rc_par, 0)
+            par_data = json.loads(parity_out.read_text(encoding="utf-8"))
+            self.assertEqual(par_data["compared_libraries"], 1)
+            self.assertGreater(par_data["libraries"][0]["summary"]["shared_active"], 500)
+
+
 if __name__ == "__main__":
     unittest.main()

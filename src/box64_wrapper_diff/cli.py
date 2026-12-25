@@ -9,10 +9,10 @@ from pathlib import Path
 import re
 import sys
 
-from .differ import DiffResult, diff_symbols
+from .differ import DiffResult, ParityResult, diff_symbols, diff_wrapped_64_vs_32
 from .elf_parser import ElfError, ElfInfo, parse_elf_symbols
 from .log_parser import LogTriageResult, triage_log
-from .private_header import merge_stubs, parse_private_header
+from .private_header import LintFinding, lint_private_header, merge_stubs, parse_private_header
 
 
 def _add_elf_filter_args(parser: argparse.ArgumentParser) -> None:
@@ -377,6 +377,127 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_lint(args: argparse.Namespace) -> int:
+    header = parse_private_header(args.private_h)
+    is_32bit = (args.bits == 32) if args.bits in (32, 64) else None
+    findings = lint_private_header(header, is_32bit=is_32bit)
+    if args.errors_only:
+        findings = [f for f in findings if f.severity == "error"]
+
+    if args.format == "json":
+        payload = {
+            "header": header.path,
+            "bits": 32 if (is_32bit if is_32bit is not None else "wrapped32" in Path(header.path).as_posix()) else 64,
+            "total_findings": len(findings),
+            "errors": sum(1 for f in findings if f.severity == "error"),
+            "warnings": sum(1 for f in findings if f.severity == "warning"),
+            "findings": [f.to_dict() for f in findings],
+        }
+        output = json.dumps(payload, indent=2) + "\n"
+    else:
+        lines = [
+            f"Lint: {header.path} ({len(findings)} finding(s): "
+            f"{sum(1 for f in findings if f.severity == 'error')} error(s), "
+            f"{sum(1 for f in findings if f.severity == 'warning')} warning(s))"
+        ]
+        for f in findings:
+            lines.append(
+                f"  line {f.line_number:<5} [{f.severity:<7}] {f.code:<30} {f.symbol}: {f.message}"
+            )
+        output = "\n".join(lines) + "\n"
+
+    if args.output:
+        Path(args.output).write_text(output, encoding="utf-8")
+    else:
+        sys.stdout.write(output)
+
+    if args.exit_nonzero and findings:
+        return 1
+    return 0
+
+
+def _cmd_parity(args: argparse.Namespace) -> int:
+    import os
+
+    repo = Path(args.box64_repo or os.environ.get("BOX64_REPO", "."))
+    dir64 = repo / "src" / "wrapped"
+    dir32 = repo / "src" / "wrapped32"
+    if not dir64.is_dir() or not dir32.is_dir():
+        print(
+            f"error: {repo} does not contain both src/wrapped/ and src/wrapped32/",
+            file=sys.stderr,
+        )
+        return 2
+
+    headers64 = {p.stem.removesuffix("_private"): p for p in sorted(dir64.glob("wrapped*_private.h"))}
+    headers32 = {p.stem.removesuffix("_private"): p for p in sorted(dir32.glob("wrapped*_private.h"))}
+
+    if args.lib:
+        wanted = {lib.removesuffix("_private.h").removesuffix("_private") for lib in args.lib}
+        common_libs = sorted(lib for lib in wanted if lib in headers64 and lib in headers32)
+        only_64_libs = sorted(lib for lib in wanted if lib in headers64 and lib not in headers32)
+        only_32_libs = sorted(lib for lib in wanted if lib in headers32 and lib not in headers64)
+    else:
+        common_libs = sorted(set(headers64) & set(headers32))
+        only_64_libs = sorted(set(headers64) - set(headers32))
+        only_32_libs = sorted(set(headers32) - set(headers64))
+
+    results: list[ParityResult] = []
+    for lib in common_libs:
+        h64 = parse_private_header(headers64[lib])
+        h32 = parse_private_header(headers32[lib])
+        results.append(
+            diff_wrapped_64_vs_32(
+                h64,
+                h32,
+                library=lib,
+                kinds=_kinds_from_arg(args.kind),
+                include_regex=args.include_regex,
+                exclude_regex=args.exclude_regex,
+            )
+        )
+
+    if args.format == "json":
+        payload = {
+            "box64_repo": str(repo),
+            "compared_libraries": len(results),
+            "only_in_wrapped64": only_64_libs,
+            "only_in_wrapped32": only_32_libs,
+            "total_missing_in_32": sum(len(r.missing_in_32) for r in results),
+            "total_commented_only_in_32": sum(len(r.commented_only_in_32) for r in results),
+            "libraries": [r.to_dict() for r in results],
+        }
+        output = json.dumps(payload, indent=2) + "\n"
+    else:
+        lines = [
+            f"Box64 64-vs-32 wrapper parity ({repo}): "
+            f"{len(results)} shared libs | {len(only_64_libs)} 64-bit-only | {len(only_32_libs)} 32-bit-only"
+        ]
+        for r in results:
+            if not args.show_all and not r.missing_in_32 and not r.commented_only_in_32:
+                continue
+            lines.append(
+                f"  {r.library:<32} 64={r.active_64_count:<5} 32={r.active_32_count:<5} "
+                f"shared={r.shared_active_count:<5} missing_in_32={len(r.missing_in_32):<5} "
+                f"commented_in_32={len(r.commented_only_in_32)}"
+            )
+            if args.lib:
+                for e in r.missing_in_32[:50]:
+                    lines.append(f"    [missing_in_32]   {e.symbol} ({e.macro} line {e.line_number})")
+                for e in r.commented_only_in_32[:50]:
+                    lines.append(f"    [commented_in_32] {e.symbol} ({e.macro} line {e.line_number})")
+        output = "\n".join(lines) + "\n"
+
+    if args.output:
+        Path(args.output).write_text(output, encoding="utf-8")
+    else:
+        sys.stdout.write(output)
+
+    if args.exit_nonzero and any(r.missing_in_32 or r.commented_only_in_32 for r in results):
+        return 1
+    return 0
+
+
 def _add_log_args(parser: argparse.ArgumentParser) -> None:
     import os
 
@@ -510,6 +631,58 @@ def build_parser() -> argparse.ArgumentParser:
     p_inspect.add_argument("--format", choices=("text", "json", "stubs"), default="text")
     p_inspect.add_argument("-o", "--output", default=None, help="Write output to file instead of stdout.")
     p_inspect.set_defaults(func=_cmd_inspect)
+
+    # lint
+    p_lint = subparsers.add_parser(
+        "lint",
+        help="Static linter for Box64 wrapped*_private.h signatures, hidden-sret arity, and #ifdef coverage.",
+    )
+    p_lint.add_argument("private_h", help="Path to Box64's wrapped*_private.h file.")
+    p_lint.add_argument(
+        "--bits",
+        type=int,
+        choices=(32, 64),
+        default=None,
+        help="Force 32-bit or 64-bit signature grammar (default: auto-detect from path).",
+    )
+    p_lint.add_argument(
+        "--errors-only",
+        action="store_true",
+        help="Only report severity=error findings (hide warnings).",
+    )
+    p_lint.add_argument("--format", choices=("text", "json"), default="text")
+    p_lint.add_argument(
+        "--exit-nonzero",
+        action="store_true",
+        help="Exit with code 1 if any lint findings are reported.",
+    )
+    p_lint.add_argument("-o", "--output", default=None, help="Write report to file instead of stdout.")
+    p_lint.set_defaults(func=_cmd_lint)
+
+    # parity
+    p_parity = subparsers.add_parser(
+        "parity",
+        help="Compare 64-bit src/wrapped/*_private.h against 32-bit src/wrapped32/*_private.h.",
+    )
+    p_parity.add_argument(
+        "--box64-repo",
+        default=None,
+        help="Path to Box64 checkout (default: $BOX64_REPO or '.').",
+    )
+    p_parity.add_argument(
+        "--lib",
+        action="append",
+        default=[],
+        help="Filter to specific wrapper name(s), e.g. wrappedlibc (repeatable).",
+    )
+    p_parity.add_argument("--kind", choices=("all", "func", "data"), default="all")
+    p_parity.add_argument("--include-regex", default=None)
+    p_parity.add_argument("--exclude-regex", default=None)
+    p_parity.add_argument("--show-all", action="store_true", help="Show libraries with zero gaps too.")
+    p_parity.add_argument("--format", choices=("text", "json"), default="text")
+    p_parity.add_argument("--exit-nonzero", action="store_true")
+    p_parity.add_argument("-o", "--output", default=None)
+    p_parity.set_defaults(func=_cmd_parity)
 
     return parser
 

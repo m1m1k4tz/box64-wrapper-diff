@@ -13,10 +13,13 @@ Zero third-party dependencies (Python 3.10+ stdlib only—no `readelf`, `nm`, or
   - Extracts defined (`shndx != UND/ABS`), exported (`GLOBAL`, `WEAK`, `GNU_UNIQUE`), default/protected `FUNC`, `IFUNC`, `OBJECT`, and `TLS` symbols.
   - Parses GNU symbol versioning (`.gnu.version` + `.gnu.version_d`): strips default version tags (`sym@@VER` → `sym`) and skips non-default compatibility versions (`sym@VER`) by default, with `--include-versions` to opt in.
   - Filters linker/CRT boilerplate (`_init`, `_fini`, `_edata`, `_end`, `__bss_start`, etc.) by default (`--include-boilerplate` to include).
-- **Box64 `wrapped*_private.h` parser & non-destructive merger:**
-  - Recognizes all 16 Box64 wrapper macros (`GO`, `GO2`, `GOD`, `GOM`, `GOS`, `GOSM`, `GOW`, `GOW2`, `GOWD`, `GOWM`, `GOWS`, `DATA`, `DATAB`, `DATAM`, `DATAR`, `DATAV`).
+- **Box64 `wrapped*_private.h` parser, static linter & non-destructive merger:**
+  - Recognizes all 16 Box64 wrapper macros (`GO`, `GO2`, `GOD`, `GOM`, `GOS`, `GOSM`, `GOW`, `GOW2`, `GOWD`, `GOWM`, `GOWS`, `GOWSM`, `DATA`, `DATAB`, `DATAM`, `DATAR`, `DATAV`) and `//%S` custom struct declarations.
+  - Tracks `#if`/`#ifdef`/`#ifndef`/`#elif`/`#else`/`#endif` branch conditions on every entry.
   - Separates **active**, **already-commented** (`//GO(...)`), and **truly missing** exports so commented entries are never duplicated.
   - Flags `func` vs `data` kind mismatches (and optionally `GLOBAL` vs `WEAK` binding mismatches).
+  - **`lint`**: statically checks Box64/Box32 signature letters, calling-convention codes (`F`/`W` vs `E`/`F`), `GOS`/`GOWS` hidden-`sret` pointer arity hazards (e.g., `pEEpBp_` vs `pEEppBp_`), duplicate active entries, and `#ifdef` partial branch coverage.
+  - **`parity`**: compares `src/wrapped/*_private.h` against `src/wrapped32/*_private.h` to surface 64-bit wrappers missing or commented-only in Box32.
 - **Direct `wrapperhelper` stub compatibility:**
   - Maps ELF symbol types and bindings to exact `wrapperhelper` request syntax:
     - `FUNC` / `IFUNC` (`GLOBAL`) → `//GO(sym, `
@@ -48,6 +51,12 @@ Zero third-party dependencies (Python 3.10+ stdlib only—no `readelf`, `nm`, or
 ./scripts/box64_wrapper_diff.py from-log crash.log --box64-repo /path/to/box64 --format json
 # Or via diff --from-log:
 ./scripts/box64_wrapper_diff.py diff --from-log crash.log --box64-repo /path/to/box64 --format json
+
+# 7. Lint a wrapped*_private.h header for signature, sret arity, and #ifdef branch issues
+./scripts/box64_wrapper_diff.py lint /path/to/box64/src/wrapped32/wrappedlibc_private.h
+
+# 8. Audit 64-bit vs 32-bit Box32 wrapper parity across the repo (or for one library)
+./scripts/box64_wrapper_diff.py parity --box64-repo /path/to/box64 --lib wrappedlibc
 ```
 
 Or install as a CLI command:
@@ -80,9 +89,12 @@ Missing from private header (3):
 
 ### 32-bit (Box32) Specific
 - **Auto-route `PltResolver32:` / Box32 logs to `src/wrapped32/`**: Run `from-log crash.log --box64-repo /path/to/box64 --bits 32` to map missing 32-bit symbols to the matching `src/wrapped32/wrapped*_private.h` header instead of the 64-bit `src/wrapped/` copy.
+- **Catch Box32 `sret` and `#ifdef` wrapper regressions statically**: Run `lint .../src/wrapped32/wrappedlibc_private.h` to verify signature letters, `GOS`/`GOWS` hidden-`sret` pointer arity (e.g. `pEEpBp_` vs `pEEppBp_`), and `#ifdef HAVE_LD80BITS` branch symmetry.
+- **Audit 64-vs-32 coverage parity**: Run `parity --box64-repo /path/to/box64` to list symbols active in `src/wrapped/` that are missing or commented-only in `src/wrapped32/`.
 - **Stage `wrapperhelper -32` stubs out-of-tree**: Use `merge` against a 32-bit `.so` (ELF32) and `src/wrapped32/wrapped*_private.h` to write clean stub requests into `/tmp/` without touching your Box64 checkout (or let `box64-triage wrapper-flow --bits 32` run `wrapperhelper -32` and flag 32-to-64 ABI-sensitive signatures automatically).
 
-### RISC-V (RV64) Specific
+### RISC-V (RV64) / LA64 / PPC64LE Specific
+- **Native multiarch `ldconfig` & search paths**: Automatically resolves host `.so` files on `riscv64-linux-gnu`, `loongarch64-linux-gnu`, and `powerpc64le-linux-gnu` as well as `x86_64` and `aarch64`.
 - **Check both 64-bit and 32-bit wrapper parity for RV64 distros**: Pure-Python ELF32 + ELF64 parsing runs identically on an `x86_64` workstation or RISC-V host—no cross-binutils required—to compare RV64 system libraries against `src/wrapped/` and `src/wrapped32/`.
 - **Rule out wrapper gaps before debugging RV64 DynaRec**: On RV64 bring-up and game reports, run `from-log` first to quickly confirm a crash isn't simply a missing export in the distro's RISC-V `.so` before spending time under `qemu-riscv64` or a physical board.
 
