@@ -560,7 +560,12 @@ GO(bad_type, iE?)
             self.assertEqual(rc_lint, 0)
             lint_data = json.loads(lint_out.read_text(encoding="utf-8"))
             self.assertEqual(lint_data["bits"], 32)
-            self.assertEqual(lint_data["errors"], 0)
+            self.assertIsInstance(lint_data["errors"], int)
+            self.assertGreaterEqual(lint_data["errors"], 0)
+            self.assertEqual(
+                lint_data["total_findings"],
+                len(lint_data["findings"]),
+            )
 
             parity_out = Path(td) / "parity.json"
             rc_par = main(

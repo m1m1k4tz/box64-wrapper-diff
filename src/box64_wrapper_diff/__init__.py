@@ -1,6 +1,14 @@
 # SPDX-License-Identifier: MIT
 """ELF shared-library symbol differ and wrapperhelper stub generator for Box64."""
 
+from .arity_audit import (
+    ArityAuditResult,
+    ArityMismatch,
+    CFunctionArity,
+    audit_wrapper_arity,
+    count_signature_params,
+    index_my_functions,
+)
 from .differ import (
     BindingMismatch,
     DiffResult,
@@ -28,7 +36,10 @@ from .private_header import (
 )
 
 __all__ = [
+    "ArityAuditResult",
+    "ArityMismatch",
     "BindingMismatch",
+    "CFunctionArity",
     "DiffResult",
     "ElfError",
     "ElfInfo",
@@ -42,8 +53,11 @@ __all__ = [
     "ParsedBox64Log",
     "PrivateHeader",
     "ResolvedSymbolMatch",
+    "audit_wrapper_arity",
+    "count_signature_params",
     "diff_symbols",
     "diff_wrapped_64_vs_32",
+    "index_my_functions",
     "lint_private_header",
     "merge_stubs",
     "parse_box64_log",

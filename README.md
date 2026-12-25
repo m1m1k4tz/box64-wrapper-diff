@@ -20,6 +20,7 @@ Zero third-party dependencies (Python 3.10+ stdlib only—no `readelf`, `nm`, or
   - Flags `func` vs `data` kind mismatches (and optionally `GLOBAL` vs `WEAK` binding mismatches).
   - **`lint`**: statically checks Box64/Box32 signature letters, calling-convention codes (`F`/`W` vs `E`/`F`), `GOS`/`GOWS` hidden-`sret` pointer arity hazards (e.g., `pEEpBp_` vs `pEEppBp_`), duplicate active entries, and `#ifdef` partial branch coverage.
   - **`parity`**: compares `src/wrapped/*_private.h` against `src/wrapped32/*_private.h` to surface 64-bit wrappers missing or commented-only in Box32.
+  - **`check-arity`**: cross-checks `wrapped*_private.h` `GOM`/`GOS`/`GO2` signature arities and `x64emu_t*` first-argument conventions directly against the actual `my_*/my32_*` (and `#define ALTMY`) C function definitions in `wrapped*.c`.
 - **Direct `wrapperhelper` stub compatibility:**
   - Maps ELF symbol types and bindings to exact `wrapperhelper` request syntax:
     - `FUNC` / `IFUNC` (`GLOBAL`) → `//GO(sym, `
@@ -57,6 +58,9 @@ Zero third-party dependencies (Python 3.10+ stdlib only—no `readelf`, `nm`, or
 
 # 8. Audit 64-bit vs 32-bit Box32 wrapper parity across the repo (or for one library)
 ./scripts/box64_wrapper_diff.py parity --box64-repo /path/to/box64 --lib wrappedlibc
+
+# 9. Cross-check wrapped*_private.h GOM/GOS/GO2 arities against my32_*/my_* C definitions
+./scripts/box64_wrapper_diff.py check-arity --box64-repo /path/to/box64 --bits 32 --critical-only
 ```
 
 Or install as a CLI command:

@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import sys
 
+from .arity_audit import ArityAuditResult, audit_wrapper_arity
 from .differ import DiffResult, ParityResult, diff_symbols, diff_wrapped_64_vs_32
 from .elf_parser import ElfError, ElfInfo, parse_elf_symbols
 from .log_parser import LogTriageResult, triage_log
@@ -684,7 +686,91 @@ def build_parser() -> argparse.ArgumentParser:
     p_parity.add_argument("-o", "--output", default=None)
     p_parity.set_defaults(func=_cmd_parity)
 
+    # check-arity
+    p_arity = subparsers.add_parser(
+        "check-arity",
+        help="Audit wrapped*_private.h GOM/GOS/GO2 signature arities against my_*/my32_* C definitions.",
+    )
+    p_arity.add_argument(
+        "--box64-repo",
+        default=os.environ.get("BOX64_REPO"),
+        help="Path to Box64 checkout (default: $BOX64_REPO).",
+    )
+    p_arity.add_argument(
+        "--bits",
+        type=int,
+        choices=(32, 64),
+        default=32,
+        help="Audit src/wrapped32/ (32, default) or src/wrapped/ (64).",
+    )
+    p_arity.add_argument(
+        "--header",
+        default=None,
+        help="Optional substring filter on wrapped*_private.h filename (e.g. 'libc').",
+    )
+    p_arity.add_argument(
+        "--critical-only",
+        action="store_true",
+        help="Only report critical arity/emu-shift mismatches (hide benign trailing-arg warnings).",
+    )
+    p_arity.add_argument("--format", choices=("text", "json"), default="text")
+    p_arity.add_argument(
+        "--exit-nonzero",
+        action="store_true",
+        help="Exit with code 1 if any reported mismatches are found.",
+    )
+    p_arity.add_argument("-o", "--output", default=None, help="Write report to file instead of stdout.")
+    p_arity.set_defaults(func=_cmd_check_arity)
+
     return parser
+
+
+def _format_arity_text(res: ArityAuditResult, *, critical_only: bool = False) -> str:
+    items = [m for m in res.mismatches if not critical_only or m.severity == "critical"]
+    lines = [
+        f"Box64 {res.bits}-bit wrapper arity audit ({res.box64_repo}): "
+        f"{res.checked_count} checked | {res.skipped_variadic} variadic skipped | "
+        f"{res.unresolved_targets} unresolved | {len(items)} mismatches",
+    ]
+    if items:
+        lines.append("")
+        for m in items:
+            hdr_name = Path(m.header_file).name
+            c_name = Path(m.c_file).name
+            lines.append(
+                f"  [{m.severity.upper():8s}] {m.macro}({m.symbol}, {m.signature}) "
+                f"[sig={m.sig_arity} vs c={m.c_arity}]  {hdr_name}:{m.header_line} -> {c_name}:{m.c_line}"
+            )
+            lines.append(f"             {m.target_func}({m.raw_params})")
+            lines.append(f"             {m.reason}")
+    return "\n".join(lines) + "\n"
+
+
+def _cmd_check_arity(args: argparse.Namespace) -> int:
+    if not args.box64_repo:
+        print("error: --box64-repo (or $BOX64_REPO) is required for check-arity", file=sys.stderr)
+        return 2
+    res = audit_wrapper_arity(args.box64_repo, bits=args.bits, header_filter=args.header)
+    if args.critical_only:
+        res = ArityAuditResult(
+            box64_repo=res.box64_repo,
+            bits=res.bits,
+            checked_count=res.checked_count,
+            skipped_variadic=res.skipped_variadic,
+            unresolved_targets=res.unresolved_targets,
+            mismatches=[m for m in res.mismatches if m.severity == "critical"],
+        )
+    if args.format == "json":
+        out = json.dumps(res.to_dict(), indent=2) + "\n"
+    else:
+        out = _format_arity_text(res, critical_only=args.critical_only)
+    if args.output:
+        Path(args.output).write_text(out, encoding="utf-8")
+    else:
+        sys.stdout.write(out)
+    if args.exit_nonzero and res.mismatches:
+        return 1
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
