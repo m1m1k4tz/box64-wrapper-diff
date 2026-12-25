@@ -20,8 +20,23 @@ _MACRO_RE = re.compile(
     r"(?P<macro>GO(?:W?(?:SM|[2DMS])?)|DATA[BMVR]?)"
     r"\s*\(\s*(?P<sym>[^,\s)]+)\s*(?:,(?P<rest>.*))?$"
 )
-_IF_RE = re.compile(r"^\s*#\s*(?:if|ifdef|ifndef)\b")
+_IF_RE = re.compile(r"^\s*#\s*(?P<kind>ifdef|ifndef|if)\s+(?P<expr>.+?)\s*$")
+_ELIF_RE = re.compile(r"^\s*#\s*elif\s+(?P<expr>.+?)\s*$")
+_ELSE_RE = re.compile(r"^\s*#\s*else\b")
 _ENDIF_RE = re.compile(r"^\s*#\s*endif\b")
+_CUSTOM_STRUCT_RE = re.compile(r"^\s*//%S\s+([A-Za-z0-9])\b")
+
+# Exact Box64 / Box32 signature alphabets from rebuild_wrappers.py & rebuild_wrappers_32.py
+BOX64_SIG_TYPES = frozenset(
+    "EvcwiICWuUfdDlLpVOSNHPAxXYb01"
+)
+BOX64_CALL_CONVS = frozenset("FW")
+
+BOX32_SIG_TYPES = frozenset(
+    "EvcwiICWuUfdDKlLphHaAVOS2PNMsrbB_tXn"
+)
+BOX32_CALL_CONVS = frozenset("EF")
+SRET_MACROS = frozenset({"GOS", "GOWS", "GOSM", "GOWSM"})
 
 
 @dataclass(frozen=True)
@@ -36,6 +51,38 @@ class HeaderEntry:
     has_signature: bool
     line_number: int
     raw_line: str
+    signature: str | None = None
+    condition: str | None = None
+
+
+@dataclass(frozen=True)
+class LintFinding:
+    """A single static lint finding for a Box64 wrapped*_private.h header."""
+
+    code: str
+    severity: str  # "error" or "warning"
+    symbol: str
+    line_number: int
+    message: str
+    macro: str | None = None
+    signature: str | None = None
+    condition: str | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        out: dict[str, object] = {
+            "code": self.code,
+            "severity": self.severity,
+            "symbol": self.symbol,
+            "line_number": self.line_number,
+            "message": self.message,
+        }
+        if self.macro is not None:
+            out["macro"] = self.macro
+        if self.signature is not None:
+            out["signature"] = self.signature
+        if self.condition is not None:
+            out["condition"] = self.condition
+        return out
 
 
 @dataclass(frozen=True)
@@ -46,10 +93,27 @@ class PrivateHeader:
     entries: list[HeaderEntry]
     active_by_symbol: dict[str, list[HeaderEntry]]
     commented_by_symbol: dict[str, list[HeaderEntry]]
+    custom_struct_letters: frozenset[str] = frozenset()
 
     @property
     def all_symbols(self) -> set[str]:
         return set(self.active_by_symbol) | set(self.commented_by_symbol)
+
+
+def _extract_signature(rest: str | None, *, kind: str) -> str | None:
+    if not rest:
+        return None
+    # Strip trailing C++ or C comments.
+    cleaned = rest.split("//", 1)[0].split("/*", 1)[0].strip()
+    if cleaned.endswith(")"):
+        cleaned = cleaned[:-1].strip()
+    if not cleaned:
+        return None
+    if kind != "func":
+        return cleaned
+    # First comma-separated token in rest is the signature (GO2/GOW2 have a 3rd arg).
+    first_arg = cleaned.split(",", 1)[0].strip()
+    return first_arg or None
 
 
 def _has_signature_payload(rest: str | None) -> bool:
@@ -62,13 +126,62 @@ def _has_signature_payload(rest: str | None) -> bool:
     return bool(cleaned)
 
 
+def _format_cond_stack(stack: list[tuple[str, str]]) -> str | None:
+    if not stack:
+        return None
+    # Ignore the standard top-of-file macro guard: #if !(defined(GO) && ...)
+    relevant = [
+        expr for _kind, expr in stack if not ("defined(GO)" in expr and "defined(DATA)" in expr)
+    ]
+    if not relevant:
+        return None
+    return " && ".join(relevant)
+
+
 def parse_private_header_text(text: str, path: str = "<memory>") -> PrivateHeader:
     """Parse active and commented GO*/DATA* entries from private header text."""
     entries: list[HeaderEntry] = []
     active_by_symbol: dict[str, list[HeaderEntry]] = {}
     commented_by_symbol: dict[str, list[HeaderEntry]] = {}
+    custom_structs: set[str] = set()
+    cond_stack: list[tuple[str, str]] = []  # (orig_expr, current_branch_expr)
 
     for lineno, raw_line in enumerate(text.splitlines(), start=1):
+        m_struct = _CUSTOM_STRUCT_RE.match(raw_line)
+        if m_struct:
+            custom_structs.add(m_struct.group(1))
+            continue
+
+        m_if = _IF_RE.match(raw_line)
+        if m_if:
+            kind_if = m_if.group("kind")
+            expr = m_if.group("expr").split("//", 1)[0].split("/*", 1)[0].strip()
+            if kind_if == "ifdef":
+                branch = f"defined({expr})"
+            elif kind_if == "ifndef":
+                branch = f"!defined({expr})"
+            else:
+                branch = expr
+            cond_stack.append((branch, branch))
+            continue
+
+        m_elif = _ELIF_RE.match(raw_line)
+        if m_elif and cond_stack:
+            expr = m_elif.group("expr").split("//", 1)[0].split("/*", 1)[0].strip()
+            orig_expr, _ = cond_stack[-1]
+            cond_stack[-1] = (orig_expr, expr)
+            continue
+
+        if _ELSE_RE.match(raw_line) and cond_stack:
+            orig_expr, _ = cond_stack[-1]
+            neg = orig_expr[1:] if orig_expr.startswith("!") else f"!({orig_expr})"
+            cond_stack[-1] = (orig_expr, neg)
+            continue
+
+        if _ENDIF_RE.match(raw_line) and cond_stack:
+            cond_stack.pop()
+            continue
+
         match = _MACRO_RE.match(raw_line)
         if not match:
             continue
@@ -78,15 +191,18 @@ def parse_private_header_text(text: str, path: str = "<memory>") -> PrivateHeade
         symbol = match.group("sym")
         is_commented = match.group("comment") is not None
         kind = "func" if macro in FUNCTION_MACROS else "data"
+        rest = match.group("rest")
         entry = HeaderEntry(
             symbol=symbol,
             macro=macro,
             kind=kind,
             is_weak=macro in WEAK_MACROS,
             is_commented=is_commented,
-            has_signature=_has_signature_payload(match.group("rest")),
+            has_signature=_has_signature_payload(rest),
             line_number=lineno,
             raw_line=raw_line,
+            signature=_extract_signature(rest, kind=kind),
+            condition=_format_cond_stack(cond_stack),
         )
         entries.append(entry)
         target_map = commented_by_symbol if is_commented else active_by_symbol
@@ -97,6 +213,7 @@ def parse_private_header_text(text: str, path: str = "<memory>") -> PrivateHeade
         entries=entries,
         active_by_symbol=active_by_symbol,
         commented_by_symbol=commented_by_symbol,
+        custom_struct_letters=frozenset(custom_structs),
     )
 
 
@@ -105,6 +222,191 @@ def parse_private_header(path: str | Path) -> PrivateHeader:
     header_path = Path(path)
     text = header_path.read_text(encoding="utf-8", errors="replace")
     return parse_private_header_text(text, path=str(header_path))
+
+
+def lint_private_header(
+    header: PrivateHeader,
+    *,
+    is_32bit: bool | None = None,
+) -> list[LintFinding]:
+    """Static linter for Box64 wrapped*_private.h headers.
+
+    Detects:
+      - Missing signatures on active GO* function macros
+      - Invalid calling-convention or signature type letters (respecting //%S structs)
+      - GOS/GOWS/GOSM/GOWSM hidden-sret pointer arity hazards (e.g. pEEpBp_ vs pEEppBp_)
+      - Branch-masked #ifdef symbols (active in one branch, commented out in sibling branch)
+      - Duplicate active entries for the same symbol in the exact same preprocessor branch
+    """
+    if is_32bit is None:
+        is_32bit = "wrapped32" in Path(header.path).as_posix()
+
+    valid_types = (BOX32_SIG_TYPES if is_32bit else BOX64_SIG_TYPES) | header.custom_struct_letters
+    valid_convs = BOX32_CALL_CONVS if is_32bit else BOX64_CALL_CONVS
+
+    findings: list[LintFinding] = []
+
+    for sym, active_list in sorted(header.active_by_symbol.items()):
+        seen_conds: dict[str | None, int] = {}
+        for entry in active_list:
+            if entry.condition in seen_conds:
+                findings.append(
+                    LintFinding(
+                        code="duplicate_active_same_branch",
+                        severity="warning",
+                        symbol=sym,
+                        line_number=entry.line_number,
+                        macro=entry.macro,
+                        signature=entry.signature,
+                        condition=entry.condition,
+                        message=(
+                            f"Duplicate active {entry.macro}({sym}) in same preprocessor branch "
+                            f"(first seen at line {seen_conds[entry.condition]})."
+                        ),
+                    )
+                )
+            else:
+                seen_conds[entry.condition] = entry.line_number
+
+            if entry.kind != "func":
+                continue
+
+            sig = entry.signature
+            if not sig:
+                findings.append(
+                    LintFinding(
+                        code="empty_signature",
+                        severity="error",
+                        symbol=sym,
+                        line_number=entry.line_number,
+                        macro=entry.macro,
+                        condition=entry.condition,
+                        message=f"Active {entry.macro}({sym}) has an empty wrapper signature.",
+                    )
+                )
+                continue
+
+            if len(sig) < 2:
+                findings.append(
+                    LintFinding(
+                        code="short_signature",
+                        severity="error",
+                        symbol=sym,
+                        line_number=entry.line_number,
+                        macro=entry.macro,
+                        signature=sig,
+                        condition=entry.condition,
+                        message=f"Signature {sig!r} is shorter than 2 characters (ret + calling conv).",
+                    )
+                )
+                continue
+
+            ret_ch, cc_ch, args_str = sig[0], sig[1], sig[2:]
+            if cc_ch not in valid_convs:
+                findings.append(
+                    LintFinding(
+                        code="invalid_calling_convention",
+                        severity="error",
+                        symbol=sym,
+                        line_number=entry.line_number,
+                        macro=entry.macro,
+                        signature=sig,
+                        condition=entry.condition,
+                        message=(
+                            f"Invalid calling-convention letter {cc_ch!r} in {sig!r} "
+                            f"(expected one of {sorted(valid_convs)} for {'32' if is_32bit else '64'}-bit)."
+                        ),
+                    )
+                )
+
+            bad_letters = sorted({ch for ch in (ret_ch + args_str) if ch not in valid_types})
+            if bad_letters:
+                findings.append(
+                    LintFinding(
+                        code="unknown_type_letter",
+                        severity="warning",
+                        symbol=sym,
+                        line_number=entry.line_number,
+                        macro=entry.macro,
+                        signature=sig,
+                        condition=entry.condition,
+                        message=(
+                            f"Unknown signature type letter(s) {bad_letters} in {sig!r} "
+                            f"for {'32' if is_32bit else '64'}-bit wrapper."
+                        ),
+                    )
+                )
+
+            # Check GOS/GOWS/GOSM/GOWSM hidden sret pointer conventions.
+            if entry.macro in SRET_MACROS and ret_ch == "p":
+                # Strip leading emu marker 'E' (my32_ wrappers pass x64emu_t* before sret).
+                eff_args = args_str[1:] if args_str.startswith("E") else args_str
+                if not eff_args or eff_args[0] != "p":
+                    findings.append(
+                        LintFinding(
+                            code="sret_missing_dest_ptr",
+                            severity="error",
+                            symbol=sym,
+                            line_number=entry.line_number,
+                            macro=entry.macro,
+                            signature=sig,
+                            condition=entry.condition,
+                            message=(
+                                f"{entry.macro}({sym}, {sig}) returns hidden sret pointer ('p') "
+                                f"but first argument after emu is not 'p'."
+                            ),
+                        )
+                    )
+                elif is_32bit and ("Bp_" in eff_args or "bp_" in eff_args):
+                    # Functions like strtold(sret, const char* nptr, char** endptr) need at least
+                    # two pointer args before Bp_/bp_ (the hidden sret ptr + input pointer).
+                    bp_idx = eff_args.find("Bp_")
+                    if bp_idx == -1:
+                        bp_idx = eff_args.find("bp_")
+                    prefix_args = eff_args[:bp_idx]
+                    ptr_count = sum(1 for ch in prefix_args if ch in ("p", "t", "h", "H"))
+                    if ptr_count < 2:
+                        findings.append(
+                            LintFinding(
+                                code="sret_endptr_arity_hazard",
+                                severity="error",
+                                symbol=sym,
+                                line_number=entry.line_number,
+                                macro=entry.macro,
+                                signature=sig,
+                                condition=entry.condition,
+                                message=(
+                                    f"{entry.macro}({sym}, {sig}) has hidden sret + endptr (Bp_/bp_) "
+                                    f"with only {ptr_count} leading pointer arg(s) before endptr; "
+                                    f"expected >= 2 (hidden sret + input pointer, e.g. pEEppBp_)."
+                                ),
+                            )
+                        )
+
+        # Flag symbols active in one #ifdef branch but commented out in another branch.
+        commented_list = header.commented_by_symbol.get(sym, [])
+        if commented_list:
+            active_conds = {e.condition for e in active_list}
+            for c_entry in commented_list:
+                if c_entry.condition != None and c_entry.condition not in active_conds:
+                    findings.append(
+                        LintFinding(
+                            code="ifdef_branch_partial_coverage",
+                            severity="warning",
+                            symbol=sym,
+                            line_number=c_entry.line_number,
+                            macro=c_entry.macro,
+                            signature=c_entry.signature,
+                            condition=c_entry.condition,
+                            message=(
+                                f"Symbol {sym} is active under {sorted(c or '<unconditional>' for c in active_conds)} "
+                                f"but commented out under {c_entry.condition!r}."
+                            ),
+                        )
+                    )
+
+    findings.sort(key=lambda f: (f.line_number, f.symbol, f.code))
+    return findings
 
 
 def _sort_key(symbol: str) -> tuple[str, str]:
