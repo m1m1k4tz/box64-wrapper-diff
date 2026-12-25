@@ -78,6 +78,10 @@ Missing from private header (3):
 - **Bootstrap new library wrappers without `readelf`/`nm`**: Run `inspect libfoo.so --format stubs` on a brand-new `.so` (ELF32 or ELF64) or `merge` into a `/tmp/` header copy to feed directly into `wrapperhelper/bin/wrapperhelper`.
 - **Avoid duplicate or broken versioned entries**: GNU symbol versioning (`sym@@VER` default vs. `sym@VER` compat) and CRT boilerplate filtering keep generated stubs clean and safe to review.
 
+### 32-bit (Box32) Specific
+- **Auto-route `PltResolver32:` / Box32 logs to `src/wrapped32/`**: Run `from-log crash.log --box64-repo /path/to/box64 --bits 32` to map missing 32-bit symbols to the matching `src/wrapped32/wrapped*_private.h` header instead of the 64-bit `src/wrapped/` copy.
+- **Stage `wrapperhelper -32` stubs out-of-tree**: Use `merge` against a 32-bit `.so` (ELF32) and `src/wrapped32/wrapped*_private.h` to write clean stub requests into `/tmp/` without touching your Box64 checkout (or let `box64-triage wrapper-flow --bits 32` run `wrapperhelper -32` and flag 32-to-64 ABI-sensitive signatures automatically).
+
 ### RISC-V (RV64) Specific
 - **Check both 64-bit and 32-bit wrapper parity for RV64 distros**: Pure-Python ELF32 + ELF64 parsing runs identically on an `x86_64` workstation or RISC-V host—no cross-binutils required—to compare RV64 system libraries against `src/wrapped/` and `src/wrapped32/`.
 - **Rule out wrapper gaps before debugging RV64 DynaRec**: On RV64 bring-up and game reports, run `from-log` first to quickly confirm a crash isn't simply a missing export in the distro's RISC-V `.so` before spending time under `qemu-riscv64` or a physical board.
