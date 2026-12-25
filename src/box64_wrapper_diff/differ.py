@@ -215,3 +215,115 @@ def diff_symbols(
         kind_mismatches=kind_mismatches,
         binding_mismatches=binding_mismatches,
     )
+
+
+@dataclass(frozen=True)
+class ParityResult:
+    """Parity diff comparing 64-bit src/wrapped/*_private.h against 32-bit src/wrapped32/*_private.h."""
+
+    library: str
+    header_64_path: str
+    header_32_path: str
+    active_64_count: int
+    active_32_count: int
+    shared_active_count: int
+    missing_in_32: list[HeaderEntry]
+    commented_only_in_32: list[HeaderEntry]
+    only_in_32: list[HeaderEntry]
+
+    def to_dict(self) -> dict[str, object]:
+        def _entry_dict(e: HeaderEntry) -> dict[str, object]:
+            out: dict[str, object] = {
+                "symbol": e.symbol,
+                "macro": e.macro,
+                "kind": e.kind,
+                "line_number": e.line_number,
+            }
+            if e.signature:
+                out["signature"] = e.signature
+            if e.condition:
+                out["condition"] = e.condition
+            return out
+
+        return {
+            "library": self.library,
+            "header_64": self.header_64_path,
+            "header_32": self.header_32_path,
+            "summary": {
+                "active_64": self.active_64_count,
+                "active_32": self.active_32_count,
+                "shared_active": self.shared_active_count,
+                "missing_in_32": len(self.missing_in_32),
+                "commented_only_in_32": len(self.commented_only_in_32),
+                "only_in_32": len(self.only_in_32),
+            },
+            "missing_in_32": [_entry_dict(e) for e in self.missing_in_32],
+            "commented_only_in_32": [_entry_dict(e) for e in self.commented_only_in_32],
+            "only_in_32": [_entry_dict(e) for e in self.only_in_32],
+        }
+
+
+def diff_wrapped_64_vs_32(
+    header_64: PrivateHeader,
+    header_32: PrivateHeader,
+    *,
+    library: str | None = None,
+    kinds: set[str] | None = None,
+    include_regex: str | None = None,
+    exclude_regex: str | None = None,
+) -> ParityResult:
+    """Compare active symbols in a 64-bit wrapped*_private.h against its 32-bit wrapped32 counterpart."""
+    from pathlib import Path
+
+    allowed_kinds = kinds if kinds is not None else {"func", "data"}
+    inc_re = re.compile(include_regex) if include_regex else None
+    exc_re = re.compile(exclude_regex) if exclude_regex else None
+
+    def _keep(sym: str, entry: HeaderEntry) -> bool:
+        if entry.kind not in allowed_kinds:
+            return False
+        if inc_re and not inc_re.search(sym):
+            return False
+        if exc_re and exc_re.search(sym):
+            return False
+        return True
+
+    active_64 = {
+        sym: entries[0]
+        for sym, entries in sorted(header_64.active_by_symbol.items())
+        if _keep(sym, entries[0])
+    }
+    active_32 = {
+        sym: entries[0]
+        for sym, entries in sorted(header_32.active_by_symbol.items())
+        if _keep(sym, entries[0])
+    }
+
+    missing_in_32: list[HeaderEntry] = []
+    commented_only_in_32: list[HeaderEntry] = []
+    shared_count = 0
+
+    for sym, entry64 in active_64.items():
+        if sym in active_32:
+            shared_count += 1
+        elif sym in header_32.commented_by_symbol:
+            commented_only_in_32.append(entry64)
+        else:
+            missing_in_32.append(entry64)
+
+    only_in_32 = [
+        entry32 for sym, entry32 in active_32.items() if sym not in active_64
+    ]
+
+    lib_name = library or Path(header_64.path).stem.removesuffix("_private")
+    return ParityResult(
+        library=lib_name,
+        header_64_path=header_64.path,
+        header_32_path=header_32.path,
+        active_64_count=len(active_64),
+        active_32_count=len(active_32),
+        shared_active_count=shared_count,
+        missing_in_32=missing_in_32,
+        commented_only_in_32=commented_only_in_32,
+        only_in_32=only_in_32,
+    )
