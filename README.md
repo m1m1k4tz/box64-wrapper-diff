@@ -70,6 +70,18 @@ Missing from private header (3):
   crc32_combine_op                         FUNC   GLOBAL [@@ZLIB_1.2.12]  ->  //GO(crc32_combine_op, 
 ```
 
+## Use Cases for Maintainers
+
+### General
+- **Triage "Symbol not found" reports straight from a user log**: Run `from-log crash.log --box64-repo /path/to/box64` to automatically map missing symbols to the host `.so`, locate the matching `wrapped*_private.h`, and see whether each symbol is truly missing or already commented out (`//GO`).
+- **Keep wrappers current after distro library bumps**: Run `diff /lib/x86_64-linux-gnu/libfoo.so.N .../wrappedlibfoo_private.h` after glibc, SDL, Vulkan, GTK, or OpenSSL upgrades to spot newly exported symbols, stale entries, and `func` vs. `data` or `GLOBAL` vs. `WEAK` mismatches.
+- **Bootstrap new library wrappers without `readelf`/`nm`**: Run `inspect libfoo.so --format stubs` on a brand-new `.so` (ELF32 or ELF64) or `merge` into a `/tmp/` header copy to feed directly into `wrapperhelper/bin/wrapperhelper`.
+- **Avoid duplicate or broken versioned entries**: GNU symbol versioning (`sym@@VER` default vs. `sym@VER` compat) and CRT boilerplate filtering keep generated stubs clean and safe to review.
+
+### RISC-V (RV64) Specific
+- **Check both 64-bit and 32-bit wrapper parity for RV64 distros**: Pure-Python ELF32 + ELF64 parsing runs identically on an `x86_64` workstation or RISC-V host—no cross-binutils required—to compare RV64 system libraries against `src/wrapped/` and `src/wrapped32/`.
+- **Rule out wrapper gaps before debugging RV64 DynaRec**: On RV64 bring-up and game reports, run `from-log` first to quickly confirm a crash isn't simply a missing export in the distro's RISC-V `.so` before spending time under `qemu-riscv64` or a physical board.
+
 ## Running Tests
 
 ```bash
