@@ -309,7 +309,11 @@ def _load_ldconfig_cache(*, is_32bit: bool = False) -> dict[str, Path]:
             continue
         left, right = line.split("=>", 1)
         soname = left.strip().split()[0]
-        is_64_entry = "64" in left or "x86-64" in left or "AArch64" in left
+        left_lower = left.lower()
+        is_64_entry = any(
+            marker in left_lower
+            for marker in ("64", "x86-64", "aarch64", "risc-v", "riscv", "loongarch", "ppc64", "powerpc64")
+        )
         if is_32bit and is_64_entry:
             continue
         if not is_32bit and not is_64_entry:
@@ -351,6 +355,14 @@ def resolve_host_so(
             "/usr/lib/x86_64-linux-gnu",
             "/lib/aarch64-linux-gnu",
             "/usr/lib/aarch64-linux-gnu",
+            "/lib/riscv64-linux-gnu",
+            "/usr/lib/riscv64-linux-gnu",
+            "/usr/riscv64-linux-gnu/lib",
+            "/lib/loongarch64-linux-gnu",
+            "/usr/lib/loongarch64-linux-gnu",
+            "/usr/loongarch64-linux-gnu/lib",
+            "/lib/powerpc64le-linux-gnu",
+            "/usr/lib/powerpc64le-linux-gnu",
             "/lib64",
             "/usr/lib64",
             "/lib",
