@@ -37,6 +37,10 @@ BOX32_SIG_TYPES = frozenset(
 )
 BOX32_CALL_CONVS = frozenset("EF")
 SRET_MACROS = frozenset({"GOS", "GOWS", "GOSM", "GOWSM"})
+RAW_PASSTHROUGH_MACROS = frozenset({"GO", "GOW"})
+PAGESIZE_SENSITIVE_FUNCS = frozenset(
+    {"madvise", "__madvise", "posix_madvise", "mmap", "mmap64", "munmap", "mprotect", "mremap"}
+)
 
 
 @dataclass(frozen=True)
@@ -382,6 +386,31 @@ def lint_private_header(
                                 ),
                             )
                         )
+
+            # Flag raw GO/GOW passthroughs for page-size-sensitive memory syscalls (16K/64K page hazard).
+            hdr_name = Path(header.path).name.lower()
+            is_alt_allocator = "tcmalloc" in hdr_name or "jemalloc" in hdr_name
+            if (
+                sym in PAGESIZE_SENSITIVE_FUNCS
+                and entry.macro in RAW_PASSTHROUGH_MACROS
+                and not is_alt_allocator
+            ):
+                findings.append(
+                    LintFinding(
+                        code="raw_pagesize_sensitive_wrapper",
+                        severity="error",
+                        symbol=sym,
+                        line_number=entry.line_number,
+                        macro=entry.macro,
+                        signature=sig,
+                        condition=entry.condition,
+                        message=(
+                            f"Raw {entry.macro}({sym}, {sig}) bypasses Box64's 4K-on-16K/64K sub-page "
+                            f"emulation (causes EINVAL on 4K-aligned addresses or wipes adjacent guest "
+                            f"sub-pages on MADV_DONTNEED); route via GOM/GO2 to my_{sym} instead."
+                        ),
+                    )
+                )
 
         # Flag symbols active in one #ifdef branch but commented out in another branch.
         commented_list = header.commented_by_symbol.get(sym, [])

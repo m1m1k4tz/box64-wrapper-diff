@@ -18,7 +18,7 @@ Zero third-party dependencies (Python 3.10+ stdlib only—no `readelf`, `nm`, or
   - Tracks `#if`/`#ifdef`/`#ifndef`/`#elif`/`#else`/`#endif` branch conditions on every entry.
   - Separates **active**, **already-commented** (`//GO(...)`), and **truly missing** exports so commented entries are never duplicated.
   - Flags `func` vs `data` kind mismatches (and optionally `GLOBAL` vs `WEAK` binding mismatches).
-  - **`lint`**: statically checks Box64/Box32 signature letters, calling-convention codes (`F`/`W` vs `E`/`F`), `GOS`/`GOWS` hidden-`sret` pointer arity hazards (e.g., `pEEpBp_` vs `pEEppBp_`), duplicate active entries, and `#ifdef` partial branch coverage.
+  - **`lint`**: statically checks Box64/Box32 signature letters, calling-convention codes (`F`/`W` vs `E`/`F`), `GOS`/`GOWS` hidden-`sret` pointer arity hazards (e.g., `pEEpBp_` vs `pEEppBp_`), raw `GO`/`GOW` page-size-sensitive wrappers (`madvise`/`posix_madvise`/`mmap`/`mprotect`/`munmap`/`mremap` 16K/64K hazards), duplicate active entries, and `#ifdef` partial branch coverage.
   - **`parity`**: compares `src/wrapped/*_private.h` against `src/wrapped32/*_private.h` to surface 64-bit wrappers missing or commented-only in Box32.
   - **`check-arity`**: cross-checks `wrapped*_private.h` `GOM`/`GOS`/`GO2` signature arities and `x64emu_t*` first-argument conventions directly against the actual `my_*/my32_*` (and `#define ALTMY`) C function definitions in `wrapped*.c`.
 - **Direct `wrapperhelper` stub compatibility:**

@@ -476,6 +476,9 @@ GOW(strtold_l, DEpBp_a)
 GOW2(strtold_l, KEpBp_a, strtod_l)
 #endif
 GOS(good_strtold, pEEppBp_)
+GO(madvise, iEpLi)
+GO(posix_madvise, iEpLi)
+GO2(__madvise, iEEpLi, my_madvise)
 GO(bad_cc, iQii)
 GO(bad_type, iE?)
 """
@@ -486,12 +489,16 @@ GO(bad_type, iE?)
 
         findings = lint_private_header(parsed, is_32bit=True)
         by_sym_code = {(f.symbol, f.code): f for f in findings}
-        # Custom //%S J struct and good_strtold (pEEppBp_) must pass cleanly
+        # Custom //%S J struct, good_strtold (pEEppBp_), and wrapped GO2(__madvise) must pass cleanly
         self.assertNotIn("SDL_JoystickGetDeviceGUID", {f.symbol for f in findings})
         self.assertNotIn("good_strtold", {f.symbol for f in findings})
-        # Broken pEEpBp_ sret arity + #ifdef branch mismatch + bad CC + bad type must be caught
+        self.assertNotIn("__madvise", {f.symbol for f in findings})
+        # Broken pEEpBp_ sret arity + raw 16K-unsafe madvise + #ifdef branch mismatch + bad CC/type must be caught
         self.assertIn(("strtold", "sret_endptr_arity_hazard"), by_sym_code)
         self.assertEqual(by_sym_code[("strtold", "sret_endptr_arity_hazard")].severity, "error")
+        self.assertIn(("madvise", "raw_pagesize_sensitive_wrapper"), by_sym_code)
+        self.assertEqual(by_sym_code[("madvise", "raw_pagesize_sensitive_wrapper")].severity, "error")
+        self.assertIn(("posix_madvise", "raw_pagesize_sensitive_wrapper"), by_sym_code)
         self.assertIn(("strtold", "ifdef_branch_partial_coverage"), by_sym_code)
         self.assertIn(("bad_cc", "invalid_calling_convention"), by_sym_code)
         self.assertIn(("bad_type", "unknown_type_letter"), by_sym_code)
