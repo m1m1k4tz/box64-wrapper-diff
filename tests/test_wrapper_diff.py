@@ -503,6 +503,35 @@ GO(bad_type, iE?)
         self.assertIn(("bad_cc", "invalid_calling_convention"), by_sym_code)
         self.assertIn(("bad_type", "unknown_type_letter"), by_sym_code)
 
+    def test_lint_valist_and_itimerspec_hazards(self):
+        from box64_wrapper_diff.private_header import lint_private_header, parse_private_header_text
+
+        h64 = parse_private_header_text(
+            "GO(PR_vsnprintf, uFpupp)\n"
+            "GOW(xmlStrVPrintf, iFpipp)\n"
+            "GO(good_vsnprintf, iFpLpA)\n"
+            "GOM(SDL_vsnprintf, iFEpLpp)\n",
+            path="src/wrapped/wrappeddemo_private.h",
+        )
+        f64 = {(f.symbol, f.code): f for f in lint_private_header(h64, is_32bit=False)}
+        self.assertIn(("PR_vsnprintf", "raw_valist_printf_wrapper"), f64)
+        self.assertEqual(f64[("PR_vsnprintf", "raw_valist_printf_wrapper")].severity, "error")
+        self.assertIn(("xmlStrVPrintf", "raw_valist_printf_wrapper"), f64)
+        self.assertNotIn("good_vsnprintf", {sym for sym, _ in f64})
+        self.assertNotIn("SDL_vsnprintf", {sym for sym, _ in f64})
+
+        h32 = parse_private_header_text(
+            "GO(timerfd_settime, iEirLL_BLL_)\n"
+            "GO(timer_gettime, iEpBLL_)\n"
+            "GO(timerfd_gettime, iEiBLLLL_)\n",
+            path="src/wrapped32/wrappedlibc_private.h",
+        )
+        f32 = {(f.symbol, f.code): f for f in lint_private_header(h32, is_32bit=True)}
+        self.assertIn(("timerfd_settime", "box32_itimerspec_size_hazard"), f32)
+        self.assertEqual(f32[("timerfd_settime", "box32_itimerspec_size_hazard")].severity, "error")
+        self.assertIn(("timer_gettime", "box32_itimerspec_size_hazard"), f32)
+        self.assertNotIn("timerfd_gettime", {sym for sym, _ in f32})
+
     def test_parity_diff_64_vs_32(self):
         from box64_wrapper_diff.differ import diff_wrapped_64_vs_32
         from box64_wrapper_diff.private_header import parse_private_header_text

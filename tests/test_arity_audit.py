@@ -123,6 +123,31 @@ class TestArityAudit(unittest.TestCase):
             self.assertEqual(res.checked_count, 2)
             self.assertEqual(res.mismatches, [])
 
+    def test_variadic_emu_mismatch_caught(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            w64 = repo / "src" / "wrapped"
+            w64.mkdir(parents=True)
+            (w64 / "wrappedgstgl.c").write_text(
+                "EXPORT void my_gst_gl_insert_debug_marker(x64emu_t* emu, void* ctx, void* fmt, uintptr_t* b) {}\n"
+                "EXPORT void my_good_var(x64emu_t* emu, void* fmt, uintptr_t* b) {}\n",
+                encoding="utf-8",
+            )
+            (w64 / "wrappedgstgl_private.h").write_text(
+                "GOM(gst_gl_insert_debug_marker, vFppV)\n"
+                "GOM(good_var, vFEpV)\n",
+                encoding="utf-8",
+            )
+
+            res = audit_wrapper_arity(repo, bits=64)
+            self.assertEqual(res.skipped_variadic, 2)
+            self.assertEqual(len(res.mismatches), 1)
+            m = res.mismatches[0]
+            self.assertEqual(m.symbol, "gst_gl_insert_debug_marker")
+            self.assertEqual(m.severity, "critical")
+            self.assertFalse(m.c_is_variadic)
+            self.assertIn("Variadic x64emu_t* first-arg mismatch", m.reason)
+
 
 if __name__ == "__main__":
     unittest.main()
