@@ -315,11 +315,6 @@ def audit_wrapper_arity(
             sig_arity, sig_var, passes_emu = count_signature_params(
                 sig, custom_structs=custom_structs if bits == 32 else frozenset()
             )
-            if sig_var or cfunc.is_variadic:
-                skipped_variadic += 1
-                continue
-
-            checked += 1
             first_param = cfunc.raw_params.split(",", 1)[0] if cfunc.raw_params else ""
             c_takes_emu = (
                 "x64emu_t" in first_param
@@ -327,6 +322,34 @@ def audit_wrapper_arity(
                 or bool(re.search(r"\*\s*emu\b", first_param))
             )
             emu_mismatch = passes_emu != c_takes_emu
+
+            if sig_var or cfunc.is_variadic:
+                skipped_variadic += 1
+                if emu_mismatch:
+                    mismatches.append(
+                        ArityMismatch(
+                            header_file=str(hdr),
+                            header_line=line_no,
+                            macro=macro,
+                            symbol=sym,
+                            target_func=target_func,
+                            signature=sig,
+                            sig_arity=sig_arity,
+                            c_file=cfunc.file,
+                            c_line=cfunc.line,
+                            c_arity=cfunc.param_count,
+                            c_is_variadic=cfunc.is_variadic,
+                            raw_params=cfunc.raw_params,
+                            severity="critical",
+                            reason=(
+                                f"Variadic x64emu_t* first-arg mismatch (sig passes_emu={passes_emu}, "
+                                f"C wrapper takes_emu={c_takes_emu}); arguments are shifted by 1"
+                            ),
+                        )
+                    )
+                continue
+
+            checked += 1
 
             if sig_arity != cfunc.param_count or emu_mismatch:
                 if sig_arity < cfunc.param_count:
