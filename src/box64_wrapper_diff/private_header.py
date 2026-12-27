@@ -41,6 +41,12 @@ RAW_PASSTHROUGH_MACROS = frozenset({"GO", "GOW"})
 PAGESIZE_SENSITIVE_FUNCS = frozenset(
     {"madvise", "__madvise", "posix_madvise", "mmap", "mmap64", "munmap", "mprotect", "mremap"}
 )
+_VALIST_PRINTF_RE = re.compile(
+    r"(?:vprintf|vfprintf|vsprintf|vsnprintf|vdprintf|vasprintf|"
+    r"vscanf|vfscanf|vsscanf|vwprintf|vswprintf|vfwprintf)",
+    re.IGNORECASE,
+)
+_ITIMERSPEC_SHORT_TOKENS = ("rLL_", "RLL_", "bLL_", "BLL_")
 
 
 @dataclass(frozen=True)
@@ -411,6 +417,51 @@ def lint_private_header(
                         ),
                     )
                 )
+
+            # Flag raw GO/GOW passthroughs for v*printf/v*scanf passing raw 'p' instead of 'A' (va_list).
+            if (
+                entry.macro in RAW_PASSTHROUGH_MACROS
+                and _VALIST_PRINTF_RE.search(sym)
+                and "err" not in sym.lower()
+                and args_str.endswith("p")
+                and not any(tok in args_str for tok in ("A", "a", "V"))
+            ):
+                findings.append(
+                    LintFinding(
+                        code="raw_valist_printf_wrapper",
+                        severity="error",
+                        symbol=sym,
+                        line_number=entry.line_number,
+                        macro=entry.macro,
+                        signature=sig,
+                        condition=entry.condition,
+                        message=(
+                            f"Raw {entry.macro}({sym}, {sig}) passes trailing 'p' instead of 'A' "
+                            f"(va_list conversion); host v*printf/v*scanf will dereference an "
+                            f"unconverted guest va_list."
+                        ),
+                    )
+                )
+
+            # Flag Box32 timerfd_*/timer_* entries encoding struct itimerspec as 2-word timespec (rLL_/BLL_).
+            if is_32bit and sym.startswith(("timerfd_", "timer_")):
+                short_tok = next((tok for tok in _ITIMERSPEC_SHORT_TOKENS if tok in args_str), None)
+                if short_tok is not None:
+                    findings.append(
+                        LintFinding(
+                            code="box32_itimerspec_size_hazard",
+                            severity="error",
+                            symbol=sym,
+                            line_number=entry.line_number,
+                            macro=entry.macro,
+                            signature=sig,
+                            condition=entry.condition,
+                            message=(
+                                f"{entry.macro}({sym}, {sig}) uses 2-word struct token {short_tok!r} "
+                                f"for struct itimerspec (expected 4-word {short_tok.replace('LL', 'LLLL')!r})."
+                            ),
+                        )
+                    )
 
         # Flag symbols active in one #ifdef branch but commented out in another branch.
         commented_list = header.commented_by_symbol.get(sym, [])
